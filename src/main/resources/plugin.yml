@@ -1,7 +1,7 @@
 name: Umami
 version: '${project.version}'
 main: world.hv2.umami.UmamiPlugin
-api-version: '1.21'
+api-version: '26.3'
 authors: [Carmelo Santana]
 website: https://github.com/carmelosantana/minecraft-umami
 description: A powerful analytics plugin that tracks player activity through the Umami API
