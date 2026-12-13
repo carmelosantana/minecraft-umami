@@ -44,9 +44,9 @@ A powerful analytics plugin that tracks **player activity** through the Umami AP
 ## Features
 
 - **Comprehensive Player Tracking**: Login/logout, chat, crafting, combat, block interactions
-- **Privacy Focused**: Configurable anonymization of player data and locations
-- **Asynchronous Processing**: Event queue system prevents server lag
-- **Robust API Client**: Built-in retry logic and error handling
+- **Privacy Focused**: Pseudonymous player ids, no IPs or names unless you opt in
+- **Asynchronous Processing**: One bounded sender thread; events are dropped, never queued without limit
+- **Robust API Client**: Bounded retries with backoff, pauses on a dead endpoint, halts on a bad key
 - **Admin Commands**: Easy management and monitoring tools
 - **Docker Support**: Ready for containerized deployments
 
@@ -56,12 +56,11 @@ A powerful analytics plugin that tracks **player activity** through the Umami AP
 
 | Event Type | Description | Data Points |
 |------------|-------------|-------------|
-| 🔐 **Login/Logout** | Player join/leave events | Player UUID, world, session duration |
-| 💬 **Chat Messages** | Public messages | Message count/content, location, timestamp |
-| 🎒 **Item Pickup** | Items collected by players | Item type, quantity, location |
-| 🔨 **Crafting** | Items crafted by players | Recipe type, quantity, location |
-| ⚔️ **Combat Events** | Player kills and deaths | Cause of death, weapon used, PvP vs PvE |
-| 🧱 **Block Interactions** | Block placement and breaking | Block type, location, tool used |
+| 🔐 **Login/Logout** | Player join/leave events | Player id, first join, op, session duration |
+| 💬 **Chat Messages** | Public messages | Message length and recipient count (never the text) |
+| 🎒 **Item Pickup** | Items collected by players | Item type, quantity |
+| 🔨 **Crafting** | Items crafted by players | Item type, quantity |
+| ⚔️ **Combat Events** | Player kills and deaths | PvP vs PvE, victim type, XP dropped |
 
 ## Installation
 
@@ -94,36 +93,56 @@ make install
 
 ## Configuration
 
-Edit `plugins/Umami/config.yml`:
+Edit `plugins/Umami/config.yml`, then run `/umami reload` (no restart needed; turning
+`enabled` off stops listeners and sending immediately):
 
 ```yaml
 # Umami Tracker Plugin Configuration
 umami:
+  # Analytics are opt-in. The plugin stays dormant when disabled.
+  # /umami reload applies a change here without a restart.
+  enabled: false
+
   # Umami API Configuration
   api:
+    # Must be https://. Plain http:// is only accepted for localhost or private-LAN IPs
+    # (127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16) and logs a warning.
     endpoint: "https://your-umami-instance.com/api/send"
     website_id: "your-website-id"
     api_key: "your-api-key"
-    timeout: 5000 # Request timeout in milliseconds
-    retry_attempts: 3
-    retry_delay: 1000 # Delay between retries in milliseconds
+    timeout: 5000 # Request timeout in milliseconds (500-30000)
+    retry_attempts: 3 # Total attempts per event, first try included (1-5). Only 429/5xx/network errors are retried.
+    retry_delay: 1000 # Base backoff in milliseconds; doubles each retry, capped at 30 s
+    queue_capacity: 500 # Pending events kept while sending; extra events are dropped and counted (10-10000)
+    page_title: "Minecraft Server" # Page title sent with every event
+    # ignore_ssl_certificates was removed: certificates are always verified.
 
   # Event Tracking Configuration
   tracking:
     # Player Activity Events
     player_login: true
     player_logout: true
-    player_chat: true
-    item_pickup: true
+    player_chat: true # Only message length and recipient count; never the text
     crafting: true
-    combat_events: true
-    block_interactions: true
+    player_kills: true
+    player_deaths: true
+    item_pickup: true
     
+    # Server Performance Metrics
+    server_performance: true
+    player_count: true
+    world_stats: false
+
   # Privacy Settings
   privacy:
-    anonymize_players: false # Hash player UUIDs
-    anonymize_chat: true # Don't send chat content, only message length
-    anonymize_locations: true # Round coordinates to nearest 100 blocks
+    # Send a keyed HMAC-SHA256 pseudonym instead of the raw UUID. The key is a random salt
+    # created on first run in plugins/Umami/privacy-salt.key; keep it private and keep it
+    # to keep ids stable.
+    anonymize_players: true
+    # Forward each player's IP to Umami (X-Forwarded-For) so it can show countries.
+    forward_ip: false
+    # Send player names, killer/victim names and death messages.
+    include_player_names: false
     
   # Filtering
   filters:
@@ -134,12 +153,12 @@ umami:
   # Debug Settings
   debug:
     enabled: false # Enable debug logging
-    log_api_calls: false # Log all API calls
-    log_events: false # Log all tracked events
-
-# Enable debug logging (shows detailed operation information)
-debug: false
+    log_api_calls: false # Log each API call (never logs the key)
+    log_events: false # Log each queued event name
 ```
+
+Keys missing from an older `config.yml` take the safe defaults above (pseudonymous ids, no IP,
+no names).
 
 ## Commands
 
@@ -178,11 +197,13 @@ The plugin sends custom events to Umami with the following structure:
   "payload": {
     "website": "your-website-id",
     "name": "minecraft_player_login",
+    "title": "Minecraft Server",
+    "url": "/game",
+    "language": "en-US",
     "data": {
-      "player": "player_12345",
-      "world": "world_nether",
-      "gamemode": "survival",
-      "location": "100,64,200"
+      "player_id": "3f1c0a9e5b7d4c2e8a6b1d0f9e8c7b6a",
+      "first_join": false,
+      "op": false
     }
   }
 }
@@ -197,18 +218,55 @@ The plugin sends custom events to Umami with the following structure:
 
 ## Privacy & Security
 
+### What leaves the server
+
+Every event is one HTTPS `POST` to `umami.api.endpoint` with this body:
+
+| Field | Value |
+|---|---|
+| `website` | `umami.api.website_id` |
+| `name` | Event name, e.g. `minecraft_player_login` |
+| `title` | `umami.api.page_title` (default `Minecraft Server`) |
+| `url` | `/game` |
+| `language` | `en-US` |
+| `data` | The event fields below |
+
+Headers: `Authorization: Bearer <api_key>` when set, and `X-Forwarded-For: <player IP>` only
+when `privacy.forward_ip: true`.
+
+Every player event carries `player_id`: an HMAC-SHA256 pseudonym by default, or the raw UUID
+when `privacy.anonymize_players: false`. `player_name` is added only with
+`privacy.include_player_names: true`.
+
+| Event | Fields | Only with `include_player_names: true` |
+|---|---|---|
+| `minecraft_server_startup` / `_shutdown`, `minecraft_plugin_reload` | none | |
+| `minecraft_plugin_test` | `test`, `timestamp` | |
+| `minecraft_player_login` | `first_join`, `op` | `player_name` |
+| `minecraft_player_logout` | `session_time` (s), `op` | `player_name` |
+| `minecraft_player_chat` | `message_length`, `recipients` (never the text) | `player_name` |
+| `minecraft_player_craft` | `item`, `amount` | `player_name` |
+| `minecraft_player_pickup` | `item`, `amount` | `player_name` |
+| `minecraft_player_death` | `death_type`, `keep_inventory`, `exp_dropped` | `player_name`, `death_message`, `killer` |
+| `minecraft_player_kill` | `victim_type`, `kill_type`, `exp_dropped` | `player_name`, `victim_name` |
+
 ### Data Anonymization
 
-- **Player Anonymization**: Hash UUIDs instead of using names
-- **Location Anonymization**: Round coordinates to nearest 100 blocks
-- **Chat Anonymization**: Send message length only, not content
+- **Player ids**: HMAC-SHA256 of the UUID keyed with a random 32-byte salt created on first run
+  in `plugins/Umami/privacy-salt.key` (owner-only permissions). Keep the file private; keep it
+  across restarts so ids stay stable; delete it to rotate every id.
+- **IP addresses**: not forwarded unless `privacy.forward_ip: true`.
+- **Names and death messages**: not sent unless `privacy.include_player_names: true`.
+- **Chat**: only the message length and recipient count, never the text.
 
-### Security Best Practices
+### Transport security
 
-- Store API keys securely
-- Use HTTPS endpoints only
-- Regular security updates
-- Monitor API access logs
+- The endpoint must be `https://`. Plain `http://` is accepted only for `localhost` or literal
+  loopback/private-LAN IPs (127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16), with a warning.
+  Anything else keeps analytics off.
+- Certificates and hostnames are always verified. The old `ignore_ssl_certificates` option was
+  removed; if it is still set, startup logs a warning and ignores it.
+- Redirects are not followed, so the API key can't be bounced to another host.
 
 ## Docker Support
 
@@ -227,17 +285,17 @@ services:
 
 ## Error Handling
 
-- **Graceful API Failures**: Plugin continues working even if Umami is down
-- **Automatic Retries**: Configurable retry attempts with exponential backoff
-- **Queue Management**: Prevents memory issues with queue size limits
-- **Configuration Validation**: Validates settings on startup
-
-## Performance
-
-- **Asynchronous Processing**: All API calls run on separate threads
-- **Event Queuing**: Batched processing prevents server lag
-- **Memory Efficient**: Automatic cleanup and queue size limits
-- **Minimal Overhead**: Event-driven architecture with caching
+- **Never blocks the server**: one daemon sender thread with a bounded queue
+  (`api.queue_capacity`, default 500). When it is full, new events are dropped and counted
+  (`/umami status`).
+- **Bounded retries**: only HTTP 429, 5xx and network errors are retried, up to
+  `api.retry_attempts` total, with exponential backoff from `api.retry_delay` capped at 30 s.
+- **Dead endpoint**: when retries run out, sending pauses for 30 s, doubling up to 15 min, and
+  resumes on the next success. Warnings are rate-limited to one a minute.
+- **Wrong key or URL**: HTTP 401, 403, 404 or a redirect halts sending until `/umami reload`,
+  with one log line.
+- **Startup**: a disabled, unconfigured or rejected endpoint never fails Paper startup; the
+  plugin just stays dormant.
 
 ## Technical Details
 

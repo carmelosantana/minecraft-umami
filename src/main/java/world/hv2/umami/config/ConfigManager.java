@@ -69,16 +69,33 @@ public class ConfigManager {
         return config.getString("umami.api.api_key", "");
     }
 
+    /** Request timeout in milliseconds, clamped to 500..30000. */
     public int getTimeout() {
-        return config.getInt("umami.api.timeout", 5000);
+        return clamp(config.getInt("umami.api.timeout", 5000), 500, 30000);
     }
 
+    /** Total attempts per event (first try included), clamped to 1..5. */
     public int getRetryAttempts() {
-        return config.getInt("umami.api.retry_attempts", 3);
+        return clamp(config.getInt("umami.api.retry_attempts", 3), 1, 5);
     }
 
+    /** Base backoff in milliseconds (doubles per retry), clamped to 100..30000. */
     public int getRetryDelay() {
-        return config.getInt("umami.api.retry_delay", 1000);
+        return clamp(config.getInt("umami.api.retry_delay", 1000), 100, 30000);
+    }
+
+    /** Pending events kept while the sender is busy; extra events are dropped. Clamped to 10..10000. */
+    public int getQueueCapacity() {
+        return clamp(config.getInt("umami.api.queue_capacity", 500), 10, 10000);
+    }
+
+    /** Page title sent with every event. */
+    public String getPageTitle() {
+        return config.getString("umami.api.page_title", "Minecraft Server");
+    }
+
+    static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     // Tracking Configuration
@@ -123,8 +140,19 @@ public class ConfigManager {
     }
 
     // Privacy Settings
+    /** Send an HMAC-SHA256 pseudonym instead of the raw UUID. Safe default: on. */
     public boolean isAnonymizePlayersEnabled() {
-        return config.getBoolean("umami.privacy.anonymize_players", false);
+        return config.getBoolean("umami.privacy.anonymize_players", true);
+    }
+
+    /** Forward the player's IP to Umami (X-Forwarded-For) for geo stats. Safe default: off. */
+    public boolean isForwardIpEnabled() {
+        return config.getBoolean("umami.privacy.forward_ip", false);
+    }
+
+    /** Send player names, killer/victim names and death messages. Safe default: off. */
+    public boolean isIncludePlayerNamesEnabled() {
+        return config.getBoolean("umami.privacy.include_player_names", false);
     }
 
     // Filter Settings
@@ -153,7 +181,11 @@ public class ConfigManager {
         return config.getBoolean("umami.debug.log_events", false);
     }
 
-    public boolean isIgnoreSslCertificatesEnabled() {
+    /**
+     * The removed trust-all TLS option. It is ignored; this only exists so startup can warn
+     * admins who still have it set.
+     */
+    public boolean isLegacyIgnoreSslSet() {
         return config.getBoolean("umami.api.ignore_ssl_certificates", false);
     }
 }

@@ -24,14 +24,12 @@ public class UmamiCommand implements CommandExecutor, TabCompleter {
     
     private final UmamiPlugin plugin;
     private final ConfigManager configManager;
-    private final UmamiService umamiService;
     
     private final List<String> subcommands = Arrays.asList("reload", "status", "test", "online", "version");
 
-    public UmamiCommand(UmamiPlugin plugin, ConfigManager configManager, UmamiService umamiService) {
+    public UmamiCommand(UmamiPlugin plugin, ConfigManager configManager) {
         this.plugin = plugin;
         this.configManager = configManager;
-        this.umamiService = umamiService;
     }
 
     @Override
@@ -81,12 +79,10 @@ public class UmamiCommand implements CommandExecutor, TabCompleter {
         }
 
         try {
-            configManager.reloadConfig();
-            sender.sendMessage(Component.text("Umami configuration reloaded successfully!", NamedTextColor.GREEN));
-            
-            // Send reload event
-            umamiService.sendEvent("minecraft_plugin_reload", null);
-            
+            plugin.reloadAnalytics();
+            boolean running = plugin.getUmamiService() != null;
+            sender.sendMessage(Component.text("Umami configuration reloaded. Analytics are "
+                    + (running ? "on." : "off."), NamedTextColor.GREEN));
         } catch (Exception e) {
             sender.sendMessage(Component.text("Failed to reload configuration: " + e.getMessage(), NamedTextColor.RED));
             plugin.getLogger().severe("Failed to reload configuration: " + e.getMessage());
@@ -102,9 +98,31 @@ public class UmamiCommand implements CommandExecutor, TabCompleter {
         }
 
         sender.sendMessage(Component.text("=== Umami Plugin Status ===", NamedTextColor.GOLD));
-        
+
+        UmamiService umamiService = plugin.getUmamiService();
+        sender.sendMessage(Component.text("Enabled: ", NamedTextColor.AQUA)
+                .append(Component.text(configManager.isEnabled() ? "yes" : "no", NamedTextColor.WHITE)));
+        String state;
+        if (umamiService == null) {
+            state = "off";
+        } else if (umamiService.isHalted()) {
+            state = "halted (endpoint rejected the key or URL; fix config and /umami reload)";
+        } else if (umamiService.isPaused()) {
+            state = "paused (endpoint unreachable, retrying later)";
+        } else {
+            state = "running";
+        }
+        sender.sendMessage(Component.text("Sender: ", NamedTextColor.AQUA)
+                .append(Component.text(state, NamedTextColor.WHITE)));
+        if (umamiService != null) {
+            sender.sendMessage(Component.text("Queue: ", NamedTextColor.AQUA)
+                    .append(Component.text(umamiService.getQueuedCount() + " pending, "
+                            + umamiService.getDroppedCount() + " dropped", NamedTextColor.WHITE)));
+        }
+
         // Configuration status
-        boolean configured = umamiService.isConfigured();
+        boolean configured = !configManager.getApiEndpoint().equals("https://your-umami-instance.com/api/send")
+                && !configManager.getWebsiteId().equals("your-website-id");
         sender.sendMessage(Component.text("Configuration: ", NamedTextColor.AQUA)
                 .append(Component.text(configured ? "✓ Configured" : "✗ Not Configured", 
                         configured ? NamedTextColor.GREEN : NamedTextColor.RED)));
@@ -147,19 +165,34 @@ public class UmamiCommand implements CommandExecutor, TabCompleter {
             return true;
         }
 
-        if (!umamiService.isConfigured()) {
-            sender.sendMessage(Component.text("Umami is not configured. Please check your config.yml file.", NamedTextColor.RED));
+        UmamiService umamiService = plugin.getUmamiService();
+        if (umamiService == null || !umamiService.isActive()) {
+            sender.sendMessage(Component.text("Umami analytics are off or not configured. Check config.yml and /umami status.", NamedTextColor.RED));
             return true;
         }
 
         sender.sendMessage(Component.text("Sending test event to Umami...", NamedTextColor.YELLOW));
-        
+
         CompletableFuture<Boolean> testFuture = umamiService.sendTestEvent();
         testFuture.whenComplete((success, throwable) -> {
-            if (success) {
-                sender.sendMessage(Component.text("✓ Test event sent successfully!", NamedTextColor.GREEN));
-            } else {
-                sender.sendMessage(Component.text("✗ Test event failed. Check server logs for details.", NamedTextColor.RED));
+            boolean ok = throwable == null && Boolean.TRUE.equals(success);
+            // Reply on the main thread; the future completes on the sender thread.
+            if (!plugin.isEnabled()) {
+                return;
+            }
+            try {
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (sender instanceof Player player && !player.isOnline()) {
+                        return;
+                    }
+                    if (ok) {
+                        sender.sendMessage(Component.text("✓ Test event sent successfully!", NamedTextColor.GREEN));
+                    } else {
+                        sender.sendMessage(Component.text("✗ Test event failed. Check server logs for details.", NamedTextColor.RED));
+                    }
+                });
+            } catch (RuntimeException ignored) {
+                // Plugin disabled between the check and the schedule; nobody to tell.
             }
         });
         

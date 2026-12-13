@@ -1,24 +1,29 @@
 # Umami Tracker Plugin Configuration
 umami:
   # Analytics are opt-in. The plugin stays dormant when disabled.
+  # /umami reload applies a change here without a restart.
   enabled: false
 
   # Umami API Configuration
   api:
+    # Must be https://. Plain http:// is only accepted for localhost or private-LAN IPs
+    # (127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16) and logs a warning.
     endpoint: "https://your-umami-instance.com/api/send"
     website_id: "your-website-id"
     api_key: "your-api-key"
-    timeout: 5000 # Request timeout in milliseconds
-    retry_attempts: 3
-    retry_delay: 1000 # Delay between retries in milliseconds
-    ignore_ssl_certificates: false # Set to true to ignore SSL certificate validation errors
+    timeout: 5000 # Request timeout in milliseconds (500-30000)
+    retry_attempts: 3 # Total attempts per event, first try included (1-5). Only 429/5xx/network errors are retried.
+    retry_delay: 1000 # Base backoff in milliseconds; doubles each retry, capped at 30 s
+    queue_capacity: 500 # Pending events kept while sending; extra events are dropped and counted (10-10000)
+    page_title: "Minecraft Server" # Page title sent with every event
+    # ignore_ssl_certificates was removed: certificates are always verified.
 
   # Event Tracking Configuration
   tracking:
     # Player Activity Events
     player_login: true
     player_logout: true
-    player_chat: true
+    player_chat: true # Only message length and recipient count; never the text
     crafting: true
     player_kills: true
     player_deaths: true
@@ -31,7 +36,14 @@ umami:
 
   # Privacy Settings
   privacy:
-    anonymize_players: false # Hash player UUIDs
+    # Send a keyed HMAC-SHA256 pseudonym instead of the raw UUID. The key is a random salt
+    # created on first run in plugins/Umami/privacy-salt.key; keep it private and keep it
+    # to keep ids stable.
+    anonymize_players: true
+    # Forward each player's IP to Umami (X-Forwarded-For) so it can show countries.
+    forward_ip: false
+    # Send player names, killer/victim names and death messages.
+    include_player_names: false
     
   # Filtering
   filters:
@@ -42,5 +54,5 @@ umami:
   # Debug Settings
   debug:
     enabled: false # Enable debug logging
-    log_api_calls: false # Log all API calls
-    log_events: false # Log all tracked events
+    log_api_calls: false # Log each API call (never logs the key)
+    log_events: false # Log each queued event name

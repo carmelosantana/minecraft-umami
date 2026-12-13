@@ -1,5 +1,10 @@
 package world.hv2.umami.listeners;
 
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.GameMode;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -12,232 +17,173 @@ import org.bukkit.event.inventory.CraftItemEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import world.hv2.umami.UmamiPlugin;
 import world.hv2.umami.config.ConfigManager;
 import world.hv2.umami.services.UmamiService;
 
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-
 /**
- * Listens to player events and sends analytics data to Umami.
+ * Turns player events into analytics. Every handler checks the cheap gates first (tracking flag,
+ * service active) and snapshots primitive values on the event thread before queueing.
  */
 public class PlayerEventListener implements Listener {
-    
-    private final UmamiPlugin plugin;
+
     private final UmamiService umamiService;
     private final ConfigManager configManager;
-    private final Map<Player, Long> playerJoinTimes;
+    private final Map<UUID, Long> playerJoinTimes = new ConcurrentHashMap<>();
 
-    public PlayerEventListener(UmamiPlugin plugin, UmamiService umamiService) {
-        this.plugin = plugin;
+    public PlayerEventListener(ConfigManager configManager, UmamiService umamiService) {
+        this.configManager = configManager;
         this.umamiService = umamiService;
-        this.configManager = plugin.getConfigManager();
-        this.playerJoinTimes = new ConcurrentHashMap<>();
+    }
+
+    private boolean tracking(boolean flag) {
+        return flag && umamiService.isActive();
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
-        if (!configManager.isPlayerLoginTracked()) {
-            return;
-        }
-
         Player player = event.getPlayer();
-        
-        // Skip if filtering is enabled
-        if (shouldIgnorePlayer(player)) {
+        playerJoinTimes.put(player.getUniqueId(), System.currentTimeMillis());
+
+        if (!tracking(configManager.isPlayerLoginTracked()) || shouldIgnorePlayer(player)) {
             return;
         }
-
-        // Record join time for session tracking
-        playerJoinTimes.put(player, System.currentTimeMillis());
-
         Map<String, Object> eventData = new HashMap<>();
         eventData.put("first_join", !player.hasPlayedBefore());
         eventData.put("op", player.isOp());
-        
         umamiService.sendPlayerEvent("minecraft_player_login", player, eventData);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
-        if (!configManager.isPlayerLogoutTracked()) {
-            return;
-        }
-
         Player player = event.getPlayer();
-        
-        // Skip if filtering is enabled
-        if (shouldIgnorePlayer(player)) {
-            return;
-        }
-
-        Map<String, Object> eventData = new HashMap<>();
-        
-        // Calculate session time
-        Long joinTime = playerJoinTimes.remove(player);
-        if (joinTime != null) {
-            long sessionTime = (System.currentTimeMillis() - joinTime) / 1000; // Convert to seconds
-            eventData.put("session_time", sessionTime);
-            
-            // Skip if session too short
-            if (sessionTime < configManager.getMinSessionTime()) {
+        UUID uuid = player.getUniqueId();
+        Long joinTime = playerJoinTimes.remove(uuid);
+        try {
+            if (!tracking(configManager.isPlayerLogoutTracked()) || shouldIgnorePlayer(player)) {
                 return;
             }
+            Map<String, Object> eventData = new HashMap<>();
+            if (joinTime != null) {
+                long sessionTime = (System.currentTimeMillis() - joinTime) / 1000;
+                if (sessionTime < configManager.getMinSessionTime()) {
+                    return;
+                }
+                eventData.put("session_time", sessionTime);
+            }
+            eventData.put("op", player.isOp());
+            umamiService.sendPlayerEvent("minecraft_player_logout", player, eventData);
+        } finally {
+            umamiService.forgetPlayer(uuid);
         }
-        
-        eventData.put("op", player.isOp());
-        
-        umamiService.sendPlayerEvent("minecraft_player_logout", player, eventData);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerChat(AsyncPlayerChatEvent event) {
-        if (!configManager.isPlayerChatTracked() || event.isCancelled()) {
+        if (!tracking(configManager.isPlayerChatTracked())) {
             return;
         }
-
         Player player = event.getPlayer();
-        
-        // Skip if filtering is enabled
         if (shouldIgnorePlayer(player)) {
             return;
         }
-
+        // Only the length is sent, never the text.
         Map<String, Object> eventData = new HashMap<>();
         eventData.put("message_length", event.getMessage().length());
         eventData.put("recipients", event.getRecipients().size());
-        
         umamiService.sendPlayerEvent("minecraft_player_chat", player, eventData);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onCraftItem(CraftItemEvent event) {
-        if (!configManager.isCraftingTracked() || event.isCancelled()) {
+        if (!tracking(configManager.isCraftingTracked()) || !(event.getWhoClicked() instanceof Player player)) {
             return;
         }
-
-        if (!(event.getWhoClicked() instanceof Player)) {
-            return;
-        }
-
-        Player player = (Player) event.getWhoClicked();
-        
-        // Skip if filtering is enabled
         if (shouldIgnorePlayer(player)) {
             return;
         }
-
         Map<String, Object> eventData = new HashMap<>();
-        eventData.put("item", event.getRecipe().getResult().getType().name().toLowerCase());
+        eventData.put("item", event.getRecipe().getResult().getType().name().toLowerCase(Locale.ROOT));
         eventData.put("amount", event.getRecipe().getResult().getAmount());
-        
         umamiService.sendPlayerEvent("minecraft_player_craft", player, eventData);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerDeath(PlayerDeathEvent event) {
-        if (!configManager.isPlayerDeathsTracked()) {
+        if (!tracking(configManager.isPlayerDeathsTracked())) {
             return;
         }
-
         Player player = event.getEntity();
-        
-        // Skip if filtering is enabled
         if (shouldIgnorePlayer(player)) {
             return;
         }
-
+        boolean includeNames = configManager.isIncludePlayerNamesEnabled();
         Map<String, Object> eventData = new HashMap<>();
-        
-        if (event.getDeathMessage() != null) {
-            eventData.put("death_message", event.getDeathMessage());
+        Player killer = player.getKiller();
+        eventData.put("death_type", killer != null ? "pvp" : "environment");
+        if (includeNames) {
+            // Death messages and killer names identify players; only sent when explicitly enabled.
+            if (event.getDeathMessage() != null) {
+                eventData.put("death_message", event.getDeathMessage());
+            }
+            if (killer != null) {
+                eventData.put("killer", killer.getName());
+            }
         }
-        
-        // Determine cause of death
-        if (player.getKiller() != null) {
-            eventData.put("killer", player.getKiller().getName());
-            eventData.put("death_type", "pvp");
-        } else {
-            eventData.put("death_type", "environment");
-        }
-        
-        eventData.put("keep_inventory", !event.getKeepInventory());
+        eventData.put("keep_inventory", event.getKeepInventory());
         eventData.put("exp_dropped", event.getDroppedExp());
-        
         umamiService.sendPlayerEvent("minecraft_player_death", player, eventData);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityPickupItem(EntityPickupItemEvent event) {
-        if (!configManager.isItemPickupTracked() || event.isCancelled()) {
+        if (!tracking(configManager.isItemPickupTracked()) || !(event.getEntity() instanceof Player player)) {
             return;
         }
-
-        if (!(event.getEntity() instanceof Player)) {
-            return;
-        }
-
-        Player player = (Player) event.getEntity();
-        
-        // Skip if filtering is enabled
         if (shouldIgnorePlayer(player)) {
             return;
         }
-
         Map<String, Object> eventData = new HashMap<>();
-        eventData.put("item", event.getItem().getItemStack().getType().name().toLowerCase());
+        eventData.put("item", event.getItem().getItemStack().getType().name().toLowerCase(Locale.ROOT));
         eventData.put("amount", event.getItem().getItemStack().getAmount());
-        
         umamiService.sendPlayerEvent("minecraft_player_pickup", player, eventData);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onEntityDeath(EntityDeathEvent event) {
-        if (!configManager.isPlayerKillsTracked()) {
+        if (!tracking(configManager.isPlayerKillsTracked())) {
             return;
         }
-
         Player killer = event.getEntity().getKiller();
-        if (killer == null) {
+        if (killer == null || shouldIgnorePlayer(killer)) {
             return;
         }
-        
-        // Skip if filtering is enabled
-        if (shouldIgnorePlayer(killer)) {
-            return;
-        }
-
         Map<String, Object> eventData = new HashMap<>();
-        eventData.put("victim_type", event.getEntity().getType().name().toLowerCase());
+        eventData.put("victim_type", event.getEntity().getType().name().toLowerCase(Locale.ROOT));
         eventData.put("exp_dropped", event.getDroppedExp());
-        
-        // Check if it's a player kill
-        if (event.getEntity() instanceof Player) {
+        if (event.getEntity() instanceof Player victim) {
             eventData.put("kill_type", "pvp");
-            eventData.put("victim_name", event.getEntity().getName());
+            if (configManager.isIncludePlayerNamesEnabled()) {
+                eventData.put("victim_name", victim.getName());
+            }
         } else {
             eventData.put("kill_type", "mob");
         }
-        
         umamiService.sendPlayerEvent("minecraft_player_kill", killer, eventData);
     }
 
-    /**
-     * Check if a player should be ignored based on filter settings
-     */
+    /** Forget all session state; called when the listener is unregistered. */
+    public void clear() {
+        playerJoinTimes.clear();
+    }
+
+    int trackedSessionCount() {
+        return playerJoinTimes.size();
+    }
+
     private boolean shouldIgnorePlayer(Player player) {
-        // Ignore ops if configured
         if (configManager.isIgnoreOpsEnabled() && player.isOp()) {
             return true;
         }
-        
-        // Ignore creative mode players if configured
-        if (configManager.isIgnoreCreativeEnabled() && player.getGameMode() == GameMode.CREATIVE) {
-            return true;
-        }
-        
-        return false;
+        return configManager.isIgnoreCreativeEnabled() && player.getGameMode() == GameMode.CREATIVE;
     }
 }
